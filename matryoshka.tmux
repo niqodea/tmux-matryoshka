@@ -1,69 +1,100 @@
-#!/usr/bin/env sh
+#!/bin/bash
 
-set -eu
+declare -r user_prefix=@matryoshka
+declare -rA default_params=(
+	# default keybinds
+	[down_keybind]=F1
+	[up_keybind]=F2
+	[up_recursive_keybind]=F3
+	# where the magic happens
+	[depth_var]=MATRYOSHKA_COUNTER
+	[inactive_table]=matryoshka-inactive
+	# Inactive state indication. $inactive_style_option is updated
+	# depending on $inactive_indication:
+	#   style-assignment - target option is directly set to:
+	#     $inactive_style_value
+	#   style-transform - target option value is transformed by:
+	#     sed $inactive_style_transform
+	#   custom - user manually sets $inactive_session_update:
+	#     a tmux command run in the previously active tmux session each
+	#     time the user descends a level
+	[inactive_indication]=style-assignment
+	[inactive_style_option]=status-style
+	[inactive_style_value]=bg=colour238,fg=colour245
+	[inactive_style_transform]='s/color236/color254/g;s/color45/color196/g'
+	# Or you can override this directly
+	[inactive_session_update]=...
+)
 
-# >>> Configuration options and default values
-down_keybind="$(tmux show-option -gqv @matryoshka_down_keybind)"
-if [ -z "$down_keybind" ]; then down_keybind='F1'; fi
+resolve_params() {
+	# param = @matryoshka/param ?: default_params[param]
+	local -n p; for p in "${!default_params[@]}"; do
+		p=$(tmux show-option -gqv $user_prefix/${!p})
+		p=${p:-${default_params[${!p}]}}
+	done
 
-up_keybind="$(tmux show-option -gqv @matryoshka_up_keybind)"
-if [ -z "$up_keybind" ]; then up_keybind='F2'; fi
+	if [[ $inactive_indication = style-assignment ]]; then
+		inactive_session_update="$(printf 'tmux set-option %s "%s"' \
+			$inactive_style_option "$inactive_style_value")"
+	elif [[ $inactive_indication = style-transform ]]; then
+		inactive_session_update="\
+			run-shell 'tmux set-option $inactive_style_option \"\$( \
+				tmux show-option -gqv $inactive_style_option    \
+				| sed \"$inactive_style_transform\")\"'"
+	elif [[ $inactive_indication = custom ]]; then
+		return 0
+	else
+		>&2 echo "Error: unknown inactive indication method:" \
+			"$inactive_indication"
+		exit 1
+	fi
+}
 
-up_recursive_keybind="$(tmux show-option -gqv @matryoshka_up_recursive_keybind)"
-if [ -z "$up_recursive_keybind" ]; then up_recursive_keybind='F3'; fi
-
-inactive_status_style_strategy="$(tmux show-option -gqv @matryoshka_inactive_status_style_strategy)"
-if [ -z "$inactive_status_style_strategy" ]; then inactive_status_style_strategy='assignment'; fi
-
-inactive_status_style="$(tmux show-option -gqv @matryoshka_inactive_status_style)"
-if [ -z "$inactive_status_style" ]; then inactive_status_style='bg=colour238,fg=colour245'; fi
-
-status_style_option="$(tmux show-option -gqv @matryoshka_status_style_option)"
-if [ -z "$status_style_option" ]; then status_style_option='status-style'; fi
-# <<< Configuration options and default values
-
-MATRYOSHKA_COUNTER_ENV_NAME='MATRYOSHKA_COUNTER'
-MATRYOSHKA_INACTIVE_TABLE_NAME='matryoshka-inactive'
+resolve_params
 
 # Down: disable the outer-most active tmux
-if [ "$inactive_status_style_strategy" = 'assignment' ]; then
-    status_style_update="set-option \"$status_style_option\" \"$inactive_status_style\""
-elif [ "$inactive_status_style_strategy" = 'sed' ]; then
-    status_style_update="run-shell 'tmux set-option \"$status_style_option\" \"\$(tmux show-option -gqv \"$status_style_option\" | sed \"$inactive_status_style\")\"'"
-else
-    >&2 echo "Error: unknown inactive status style strategy '$inactive_status_style_strategy'"
-    exit 1
-fi
-tmux bind -n "$down_keybind" \
-"set-environment \"$MATRYOSHKA_COUNTER_ENV_NAME\" 1 ; "\
-"set key-table \"$MATRYOSHKA_INACTIVE_TABLE_NAME\" ; "\
-'set prefix None ; '\
-'set prefix2 None ; '\
-"$status_style_update"
-tmux bind -T "$MATRYOSHKA_INACTIVE_TABLE_NAME" "$down_keybind" \
-"run-shell 'tmux set-environment \"$MATRYOSHKA_COUNTER_ENV_NAME\" \$(( \$(tmux show-environment \"$MATRYOSHKA_COUNTER_ENV_NAME\" | cut -d = -f 2) + 1 ))' ; "\
-"send-keys \"$down_keybind\""
+tmux bind-key -T root $down_keybind "$(cat <<- EOD
+	set-environment $depth_var 1
+	set-option key-table $inactive_table
+	set-option prefix None
+	set-option prefix2 None
+	$inactive_session_update
+	EOD
+)"
+
+tmux bind-key -T $inactive_table $down_keybind "$(cat <<- EOD
+	run-shell 'tmux set-environment $depth_var \$((++$depth_var))'
+	send-keys $down_keybind
+	EOD
+)"
 
 # Up: enable the inner-most inactive tmux
-tmux bind -n "$up_keybind" \
-'display-message "Error: no inactive tmux to enable"'
-tmux bind -T "$MATRYOSHKA_INACTIVE_TABLE_NAME" "$up_keybind" \
-"run-shell 'tmux set-environment \"$MATRYOSHKA_COUNTER_ENV_NAME\" \$(( \$(tmux show-environment \"$MATRYOSHKA_COUNTER_ENV_NAME\" | cut -d = -f 2) - 1 ))' ; "\
-"if-shell '[ \"\$(tmux show-environment \"$MATRYOSHKA_COUNTER_ENV_NAME\" | cut -d = -f 2)\" -eq 0 ]' "\
-"'set-environment -u \"$MATRYOSHKA_COUNTER_ENV_NAME\" ; set -u prefix ; set -u prefix2 ; set -u key-table ; set -u \"$status_style_option\"' "\
-"'send-keys \"$up_keybind\"'"
+tmux bind-key -T root $up_keybind \
+	'display-message "Error: no inactive tmux to enable"'
+
+tmux bind-key -T $inactive_table $up_keybind "$(cat <<- EOD
+	run-shell 'tmux set-environment $depth_var \$((--$depth_var))'
+	if-shell '(($depth_var))' 'send-keys $up_keybind' {
+		set-environment -u $depth_var
+		set-option -u key-table
+		set-option -u prefix
+		set-option -u prefix2
+		set-option -u $inactive_style_option
+	}
+	EOD
+)"
 
 # Up recursive: enable all tmux instances recursively
 # Useful to go back to top-level tmux or reset broken counters
-tmux bind -n "$up_recursive_keybind" \
-'send-keys ""'  # No op
-tmux bind -T "$MATRYOSHKA_INACTIVE_TABLE_NAME" "$up_recursive_keybind" \
-"send-keys \"$up_recursive_keybind\" ; "\
-"set-environment -u \"$MATRYOSHKA_COUNTER_ENV_NAME\" ; "\
-'set -u key-table ; '\
-'set -u prefix ; '\
-'set -u prefix2 ; '\
-"set -u \"$status_style_option\""
+tmux bind -T root $up_recursive_keybind \
+	'send-keys ""' # no-op
 
-# Note: `$(tmux show-environment MATRYOSHKA_COUNTER | cut -d = -f 2)` is the simplest way to retrieve the
-# value of MATRYOSHKA_COUNTER, for some reason
+tmux bind -T $inactive_table $up_recursive_keybind "$(cat <<- EOD
+	send-keys $up_recursive_keybind
+	set-environment -u $depth_var
+	set-option -u key-table
+	set-option -u prefix
+	set-option -u prefix2
+	set-option -u $inactive_style_option
+	EOD
+)"
